@@ -60,6 +60,17 @@ if CHATBOT_MODEL:
     try:
         import litellm as _litellm
         _litellm.suppress_debug_info = True
+        # Point at a self-hosted / custom OpenAI-compatible model server (Ollama,
+        # vLLM, ...) when LLM_BASE_URL is set — this is all it takes to run the
+        # advisor on our own GPU (e.g. DePaul's A100) instead of a vendor API.
+        # Use with CHATBOT_MODEL="openai/<served-model-name>". The app code is
+        # otherwise model-agnostic; these globals apply to every completion call.
+        _llm_base = os.environ.get("LLM_BASE_URL") or os.environ.get("OPENAI_API_BASE")
+        if _llm_base:
+            _litellm.api_base = _llm_base
+            _litellm.api_key = (os.environ.get("LLM_API_KEY")
+                                or os.environ.get("OPENAI_API_KEY") or "sk-noauth")
+            print(f"Advisor model: {CHATBOT_MODEL} @ {_llm_base}", flush=True)
     except ImportError:
         print("WARNING: litellm not installed — chatbot/advisor disabled. Run: pip install litellm")
         CHATBOT_MODEL = ""
