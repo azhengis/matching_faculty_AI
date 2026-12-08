@@ -50,6 +50,7 @@ SECTIONS = [
     "11_collaborators",
     "12_tone",
     "13_send_check",
+    "14_examples",
     "99_lessons",
 ]
 
@@ -69,6 +70,11 @@ SPINE = [
     "00_role", "01_how_you_think", "01a_research_process", "02_lenses",
     "03_stages_and_opening", "09_option_blocks", "10_saving", "12_tone",
     "13_send_check",
+    # Worked example turns, read every turn. Placed late (just before the
+    # lessons) because open-weight models imitate concrete examples far more
+    # reliably than they follow prose rules — this is the one block that most
+    # cuts their verbosity, echoing, and restated questions.
+    "14_examples",
     # Curated lessons distilled from eval findings, read every turn. Kept LAST so
     # it refines the rules above without being buried among them. Edited only
     # through the reviewed improve loop (evals/improve.py), never by hand in bulk.

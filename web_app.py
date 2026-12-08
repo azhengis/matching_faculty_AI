@@ -861,9 +861,18 @@ async def lifespan(app: FastAPI):
     _init_profiles_db()
     print("Loading faculty data...")
     _st["people"] = sm.load_faculty()
-    print("Loading SPECTER2 model...")
-    _st["model"] = sm.load_model()
-    _st["emb"], _st["labels"], _ = sm.get_index(_st["people"], _st["model"])
+    # Local/dev escape hatch: skip the SPECTER2 embedding model and the faculty
+    # index. The advisor chat needs neither — only collaborator matching does —
+    # and loading the model locally (no onnx_model baked in) falls through to
+    # downloading SPECTER from HuggingFace, which hangs startup. Production never
+    # sets this, so matching works there as before.
+    if os.environ.get("SKIP_FACULTY_INDEX") == "1":
+        print("SKIP_FACULTY_INDEX=1 — faculty matching disabled (advisor still works)")
+        _st["model"] = None; _st["emb"] = None; _st["labels"] = None
+    else:
+        print("Loading SPECTER2 model...")
+        _st["model"] = sm.load_model()
+        _st["emb"], _st["labels"], _ = sm.get_index(_st["people"], _st["model"])
     # NOT loaded here. See _paper_index() — 56MB of embeddings that only the
     # Stage 4 collaborator search touches, deferred past the health check.
     # Startup is the memory high-water mark: unpickling an index holds the
@@ -3009,10 +3018,10 @@ def _opening_greeting(name: str) -> str:
     first = (name or "").strip().split()
     hello = f"Hello {first[0]}!" if first else "Hello!"
     return (
-        f"{hello} I'm here to help you develop your research idea into a strong "
+        f"{hello} I'm here to help you develop a research problem into a strong "
         "research proposal.\n\n"
-        "To get started, please describe your research idea in approximately 200 "
-        "words. Try to briefly cover these five points:\n\n"
+        "To get started, please describe the research problem you want to work on "
+        "in approximately 200 words. Try to briefly cover these five points:\n\n"
         "- **Research context:** What field, population, or specific setting will "
         "your research focus on?\n"
         "- **Research problem:** What problem do you want to address, and why is "
@@ -3509,6 +3518,8 @@ def _add_references(project_id, works: list) -> None:
 
 
 def _advisor_search(query: str, mode: str = "semantic") -> dict:
+    if _st.get("model") is None:        # faculty index skipped (e.g. SKIP_FACULTY_INDEX)
+        return {"results": [], "note": "Faculty matching is unavailable in this environment."}
     try:
         clean     = sm.clean_query(query) or query
         expansion = sm.expand_query_with_llm(clean)
@@ -3927,6 +3938,40 @@ def _persist_history(project_id, history: list) -> None:
     con.execute("UPDATE projects SET chat_history = ? WHERE id = ?", (payload, project_id))
     con.commit()
     con.close()
+
+
+def _distill_dump(messages: list, ctx_len: int) -> None:
+    """Append one fine-tune training record per advisor turn, when DISTILL_DUMP
+    is set to a file path. Off (a no-op) otherwise, and never raises — a dump
+    failure must never cost a live turn.
+
+    The record is {"input": messages sent, "completion": assistant turns + tool
+    calls + tool results the loop produced}. Because the app itself writes it,
+    the INPUT is byte-identical to the production prompt — the whole point of
+    distilling through the real app rather than a reimplementation that drifts.
+    The system block is flattened from its cache-split form to a plain string.
+    """
+    path = os.environ.get("DISTILL_DUMP")
+    if not path:
+        return
+    try:
+        norm = []
+        for m in messages:
+            c = m.get("content")
+            if m.get("role") == "system" and isinstance(c, list):
+                c = "".join(b.get("text", "") for b in c)
+            entry = {"role": m.get("role"), "content": c}
+            if m.get("tool_calls"):
+                entry["tool_calls"] = m["tool_calls"]
+            if m.get("tool_call_id"):
+                entry["tool_call_id"] = m["tool_call_id"]
+            norm.append(entry)
+        record = {"input": norm[:ctx_len], "completion": norm[ctx_len:],
+                  "tools": _ADVISOR_TOOLS}
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as dump_err:
+        print(f"distill dump skipped: {dump_err}", flush=True)
 
 
 def _record_matches(project_id, results: list) -> None:
@@ -5096,10 +5141,20 @@ async def api_advisor_chat(req: Request):
             {"type": "image_url", "image_url": {"url": image_url}}]}
 
     # Everything the advisor says across one turn, including anything it wrote
-    # before reaching for a tool. Returning only the final message dropped
-    # those sentences: "Let me check what the literature says on that." vanished
-    # and the search results arrived with no lead-in.
+    # before reaching for a tool. Only the FINAL spoken segment is shown to the
+    # researcher (see the collapse at the terminal return): an open model tends
+    # to narrate a question before a tool call and then restate the same thing
+    # after the tool result, and two bot bubbles — live and on reload — is worse
+    # than losing a "let me check the literature" lead-in the tone rules forbid
+    # anyway. `turn_start` marks where this turn's messages begin in `history`,
+    # so the collapse only touches this turn, never earlier ones.
     said: list = []
+    turn_start = len(history)
+    # For fine-tune distillation (DISTILL_DUMP=path): the messages sent now are
+    # the training INPUT; everything the loop appends after this index is the
+    # ideal COMPLETION (assistant turns + tool calls + tool results). Captured
+    # here, before the loop, so the split is exact and matches production.
+    _distill_ctx = len(messages)
     try:
         # True while the previous call stopped at the token limit, so this one
         # is its continuation rather than a new message.
@@ -5185,26 +5240,36 @@ async def api_advisor_chat(req: Request):
                 continue
 
             # reason "stop" (or anything else terminal): the answer is whole.
-            # Backstop the no-candidate-list rule — only the final message, only
-            # when it looks like it offered options — and keep the stored
-            # transcript in step so a reload shows the clean version too.
-            if said:
-                fixed = _deoption_question(said[-1])
-                if fixed != said[-1]:
-                    said[-1] = fixed
-                    if history and history[-1].get("role") == "assistant":
-                        history[-1]["content"] = fixed
+            # Collapse this turn to its FINAL spoken segment. An open model
+            # often states its question before a tool call and restates it
+            # after the tool result; both are stored and both render as bot
+            # bubbles on reload. Blank the earlier spoken segments from THIS
+            # turn (their tool_calls stay, so tool pairing holds) so the
+            # researcher sees one message, live and on reload.
+            spoken_idx = [i for i in range(turn_start, len(history))
+                          if history[i].get("role") == "assistant"
+                          and (history[i].get("content") or "").strip()]
+            for i in spoken_idx[:-1]:
+                history[i]["content"] = ""
+            reply = history[spoken_idx[-1]]["content"] if spoken_idx else ""
+            # Backstop the no-candidate-list / one-question rule on that final
+            # message, and keep the stored copy in step so reload matches.
+            if reply:
+                fixed = _deoption_question(reply)
+                if fixed != reply:
+                    reply = fixed
+                    history[spoken_idx[-1]]["content"] = fixed
             _persist_history(project_id, history)
             _name_project_if_untitled(project_id, history)
-            return JSONResponse({"reply": "\n\n".join(said),
-                                 "session_id": session_id})
+            _distill_dump(messages, _distill_ctx)
+            return JSONResponse({"reply": reply, "session_id": session_id})
 
         # Fell out of the loop at the per-turn call cap — a long chain of tools
         # or continuations. Whatever it did along the way is saved, so return
         # that rather than an error on a turn that mostly worked.
         _persist_history(project_id, history)
         return JSONResponse({
-            "reply": "\n\n".join(said) or
+            "reply": (said[-1] if said else "") or
                      "I got stuck working through that one. Ask me again, "
                      "or tell me which part to focus on.",
             "session_id": session_id})
