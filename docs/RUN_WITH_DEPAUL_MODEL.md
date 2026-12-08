@@ -55,7 +55,7 @@ can't reach the model.** Reopen it every session (it lives on your laptop).
 
 ### Terminal 3 — the website (on your LAPTOP) — keep open
 ```bash
-cd ~/Documents/depaul-faculty-matcher
+cd ~/code/depaul-faculty-matcher
 CHATBOT_MODEL="openai/qwen2.5:72b-instruct" \
 LLM_BASE_URL="http://127.0.0.1:11500/v1" \
 LLM_API_KEY="ollama" \

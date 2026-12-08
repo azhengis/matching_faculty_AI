@@ -33,7 +33,7 @@ Two terminals on your laptop.
 
 **Terminal A — the app, pointed at GPT-4o, dumping training records:**
 ```bash
-cd ~/Documents/depaul-faculty-matcher
+cd ~/code/depaul-faculty-matcher
 export OPENAI_API_KEY=sk-...            # your key; not stored anywhere
 CHATBOT_MODEL="openai/gpt-4o" \
 LLM_BASE_URL="https://api.openai.com/v1" \
@@ -47,7 +47,7 @@ Wait for `Uvicorn running on http://127.0.0.1:8040`.
 
 **Terminal B — the driver (professor also uses your key):**
 ```bash
-cd ~/Documents/depaul-faculty-matcher
+cd ~/code/depaul-faculty-matcher
 export OPENAI_API_KEY=sk-...
 JUDGE=0 PROF_TURNS=8 .venv/bin/python evals/conversations.py
 ```
