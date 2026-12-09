@@ -55,25 +55,84 @@ import advisor_prompt   # assembles the advisor's system prompt from prompts/
 
 # ── LiteLLM ───────────────────────────────────────────────────────────────────
 CHATBOT_MODEL = os.environ.get("CHATBOT_MODEL", "")
+# Optional second, stronger model for the HARD turns only (see _model_for_stage).
+# Leave it unset and every turn uses CHATBOT_MODEL — the app stays single-model.
+# The point of the split: the interview turns that just reflect-and-ask run fine
+# on a cheap/open model (CHATBOT_MODEL), while writing the literature review, the
+# problem statement, and the methodology is worth the stronger model. Example
+# hybrid: CHATBOT_MODEL=openai/qwen2.5:32b-instruct (self-hosted) +
+# CHATBOT_MODEL_HEAVY=claude-sonnet-5 (vendor). Or two Claude tiers (Haiku+Opus)
+# with no self-hosting at all.
+CHATBOT_MODEL_HEAVY = os.environ.get("CHATBOT_MODEL_HEAVY", "")
+
+# Per-tier connection to a custom OpenAI-compatible server (Ollama, vLLM, ...).
+# Kept per-tier and applied PER CALL rather than on the litellm global, because a
+# hybrid run can mix a self-hosted light model (custom base) with a vendor heavy
+# model (no base) in the SAME process — a single global api_base would wrongly
+# route the vendor call to the self-hosted server too.
+_LIGHT_BASE = os.environ.get("LLM_BASE_URL") or os.environ.get("OPENAI_API_BASE")
+_LIGHT_KEY  = (os.environ.get("LLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
+               or "sk-noauth")
+# Heavy tier: its own base if the strong model is ALSO self-hosted; otherwise
+# unset, so litellm uses the vendor default endpoint with the vendor API key
+# (e.g. ANTHROPIC_API_KEY) that litellm reads from the environment on its own.
+_HEAVY_BASE = os.environ.get("LLM_BASE_URL_HEAVY")
+_HEAVY_KEY  = (os.environ.get("LLM_API_KEY_HEAVY") or "sk-noauth")
+
 _litellm = None
 if CHATBOT_MODEL:
     try:
         import litellm as _litellm
         _litellm.suppress_debug_info = True
-        # Point at a self-hosted / custom OpenAI-compatible model server (Ollama,
-        # vLLM, ...) when LLM_BASE_URL is set — this is all it takes to run the
-        # advisor on our own GPU (e.g. DePaul's A100) instead of a vendor API.
-        # Use with CHATBOT_MODEL="openai/<served-model-name>". The app code is
-        # otherwise model-agnostic; these globals apply to every completion call.
-        _llm_base = os.environ.get("LLM_BASE_URL") or os.environ.get("OPENAI_API_BASE")
-        if _llm_base:
-            _litellm.api_base = _llm_base
-            _litellm.api_key = (os.environ.get("LLM_API_KEY")
-                                or os.environ.get("OPENAI_API_KEY") or "sk-noauth")
-            print(f"Advisor model: {CHATBOT_MODEL} @ {_llm_base}", flush=True)
+        print(f"Advisor light model: {CHATBOT_MODEL}"
+              + (f" @ {_LIGHT_BASE}" if _LIGHT_BASE else ""), flush=True)
+        if CHATBOT_MODEL_HEAVY:
+            print(f"Advisor heavy model: {CHATBOT_MODEL_HEAVY}"
+                  + (f" @ {_HEAVY_BASE}" if _HEAVY_BASE else " (vendor default)"),
+                  flush=True)
     except ImportError:
         print("WARNING: litellm not installed — chatbot/advisor disabled. Run: pip install litellm")
         CHATBOT_MODEL = ""
+
+
+def _conn_for(model: str) -> tuple:
+    """(api_base, api_key) for a model. The heavy tier may sit on a different
+    server, or on a vendor API with no base at all; the light tier carries the
+    custom-server settings used by the profile page and the simple turns."""
+    if CHATBOT_MODEL_HEAVY and model == CHATBOT_MODEL_HEAVY:
+        return _HEAVY_BASE, _HEAVY_KEY
+    return _LIGHT_BASE, _LIGHT_KEY
+
+
+def _complete(**kwargs):
+    """litellm.completion with the right per-model connection injected.
+
+    Every advisor and profile completion goes through here so a hybrid run can
+    mix a self-hosted model and a vendor model in one process without a leaking
+    global api_base. When a tier has no base, nothing is injected and litellm
+    talks to the vendor default with the API key it reads from the environment.
+    """
+    model = kwargs.get("model") or CHATBOT_MODEL
+    kwargs["model"] = model
+    base, key = _conn_for(model)
+    if base:
+        kwargs.setdefault("api_base", base)
+        kwargs.setdefault("api_key", key)
+    return _litellm.completion(**kwargs)
+
+
+# Stage-based routing. The back half of a proposal (Stage 3 writing the problem
+# statement, Stage 4 building the methodology and the rest) is the work worth the
+# stronger model; Stages 1-2 are the interview, which the cheap model handles.
+_HEAVY_STAGES = {"3", "4"}
+
+
+def _model_for_stage(stage: str) -> str:
+    """The model to use this turn. Heavy for the hard stages when a heavy model
+    is configured; otherwise always the light/default model."""
+    if CHATBOT_MODEL_HEAVY and stage in _HEAVY_STAGES:
+        return CHATBOT_MODEL_HEAVY
+    return CHATBOT_MODEL
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 # DATA_DIR is where everything that must SURVIVE A REDEPLOY lives: the database
@@ -594,7 +653,7 @@ def _generate_title(text: str) -> str:
     if not (CHATBOT_MODEL and _litellm):
         return _project_title_from(text)
     try:
-        resp = _litellm.completion(
+        resp = _complete(
             model=CHATBOT_MODEL, max_tokens=24, timeout=15,
             messages=[
                 {"role": "system", "content":
@@ -1824,7 +1883,7 @@ def _distil_research_text(document_text: str) -> str | None:
         return None
 
     try:
-        resp = _litellm.completion(
+        resp = _complete(
             model=CHATBOT_MODEL,
             max_tokens=700,
             messages=[{"role": "user", "content":
@@ -2985,7 +3044,7 @@ def _deoption_question(text: str) -> str:
     current = text
     for _ in range(2):
         try:
-            resp = _litellm.completion(
+            resp = _complete(
                 model=CHATBOT_MODEL, max_tokens=500, timeout=LLM_CALL_TIMEOUT,
                 messages=[{"role": "system", "content": _DEOPTION_PROMPT},
                           {"role": "user", "content": current}])
@@ -4352,7 +4411,7 @@ def _extract_interests(bio_text, name=""):
     if not text or not CHATBOT_MODEL or not _litellm:
         return []
     try:
-        resp = _litellm.completion(
+        resp = _complete(
             model=CHATBOT_MODEL, max_tokens=220,
             messages=[{"role": "system", "content": _INTERESTS_PROMPT},
                       {"role": "user", "content": f"{name}\n\n{text[:6000]}"}])
@@ -4468,7 +4527,7 @@ async def api_profile_activities(req: Request):
                       "attach a CV or proposal, or write a bio first."}, status_code=400)
 
     try:
-        resp = _litellm.completion(
+        resp = _complete(
             model=CHATBOT_MODEL, max_tokens=600,
             messages=[{"role": "system", "content": _ACTIVITIES_PROMPT},
                       {"role": "user", "content": _activities_source_block(d)}])
@@ -4574,7 +4633,7 @@ async def api_profile_chat(req: Request):
     saved = False   # reported to the page so it can redraw the profile panel
     try:
         while True:
-            resp = _litellm.completion(model=CHATBOT_MODEL, max_tokens=1000,
+            resp = _complete(model=CHATBOT_MODEL, max_tokens=1000,
                                        tools=_PROFILE_AGENT_TOOLS, messages=messages)
             msg = resp.choices[0].message
             reason = resp.choices[0].finish_reason
@@ -4898,7 +4957,7 @@ async def api_explore_chat(req: Request):
     con.close()
     try:
         while True:
-            resp = _litellm.completion(model=CHATBOT_MODEL, max_tokens=1400,
+            resp = _complete(model=CHATBOT_MODEL, max_tokens=1400,
                                        tools=_EXPLORE_TOOLS, messages=messages)
             msg = resp.choices[0].message
             entry: dict = {"role": "assistant", "content": msg.content}
@@ -5085,6 +5144,11 @@ async def api_advisor_chat(req: Request):
     profile["proposal"]      = current_proposal
 
     stable_prompt, volatile_prompt = _advisor_system_prompt(profile)
+    # Route this turn to the light or heavy model by the stage the proposal is
+    # in. Derived from the same proposal the prompt was built from, so the model
+    # and the stage instructions always agree. A no-op (always CHATBOT_MODEL)
+    # unless CHATBOT_MODEL_HEAVY is configured.
+    advisor_model = _model_for_stage(_derive_stage(current_proposal))
     session_key   = f"advisor_{session_id}"
 
     # Prefer whatever is already in memory; fall back to the persisted copy so a
@@ -5166,7 +5230,7 @@ async def api_advisor_chat(req: Request):
             # so a high cap costs nothing (you pay only for tokens generated);
             # the continue-and-stitch logic below stays as a safety net for the
             # rare case (a full proposal draft) that still runs past it.
-            resp    = _litellm.completion(model=CHATBOT_MODEL, max_tokens=8192,
+            resp    = _complete(model=advisor_model, max_tokens=8192,
                                           timeout=LLM_CALL_TIMEOUT,
                                           tools=_ADVISOR_TOOLS, messages=messages)
             msg     = resp.choices[0].message

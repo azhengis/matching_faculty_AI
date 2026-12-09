@@ -72,6 +72,47 @@ The advisor now answers using Qwen on DePaul's GPU.
 
 ---
 
+## Hybrid: cheap/open model for the easy turns, Claude for the hard ones
+
+The advisor can run on TWO models at once and route by stage:
+- **Stages 1-2** (the interview — reflect and ask one question) → `CHATBOT_MODEL`
+- **Stages 3-4** (write the literature review, problem statement, methodology) → `CHATBOT_MODEL_HEAVY`
+
+Set `CHATBOT_MODEL_HEAVY` and the app does the rest. The profile page and all the
+simple turns stay on `CHATBOT_MODEL`. Leave `CHATBOT_MODEL_HEAVY` unset and every
+turn uses `CHATBOT_MODEL` (single-model, unchanged).
+
+**Example A — self-hosted Qwen for the easy turns + Claude for the hard ones**
+(needs the tunnel up AND an `ANTHROPIC_API_KEY`):
+```bash
+cd ~/code/depaul-faculty-matcher
+export ANTHROPIC_API_KEY=sk-ant-...
+CHATBOT_MODEL="openai/qwen2.5:32b-instruct" \
+LLM_BASE_URL="http://127.0.0.1:11500/v1" \
+LLM_API_KEY="ollama" \
+CHATBOT_MODEL_HEAVY="claude-sonnet-5" \
+LITELLM_LOCAL_MODEL_COST_MAP=True \
+.venv/bin/uvicorn web_app:app --port 8000
+```
+
+**Example B — two Claude tiers, NO self-hosting / NO tunnel needed**
+(cheap Haiku for the interview, Opus for the hard drafting):
+```bash
+cd ~/code/depaul-faculty-matcher
+export ANTHROPIC_API_KEY=sk-ant-...
+CHATBOT_MODEL="claude-haiku-4-5-20251001" \
+CHATBOT_MODEL_HEAVY="claude-opus-5" \
+.venv/bin/uvicorn web_app:app --port 8000
+```
+
+On startup you'll see both lines:
+`Advisor light model: ...` and `Advisor heavy model: ...`.
+
+If the strong model is ALSO self-hosted (on a second server), point it there with
+`LLM_BASE_URL_HEAVY` / `LLM_API_KEY_HEAVY`.
+
+---
+
 ## Coming back after your SSH expired / next day
 1. **T1:** `ssh azhengis@aiscalar`, then `tmux attach -t ollama`.
    - Still running? Nothing to do — detach (`Ctrl-b d`).
