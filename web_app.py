@@ -121,16 +121,24 @@ def _complete(**kwargs):
     return _litellm.completion(**kwargs)
 
 
-# Stage-based routing. The back half of a proposal (Stage 3 writing the problem
-# statement, Stage 4 building the methodology and the rest) is the work worth the
-# stronger model; Stages 1-2 are the interview, which the cheap model handles.
+# Stage-based routing. The heavy line is "from the literature review on": the
+# pure interview (specify the problem, draft the research questions) runs on the
+# cheap/light model; the moment research questions exist, the next work is the
+# literature search and review — a real drafting task — so the strong model
+# takes over and stays on through the problem statement (Stage 3) and the whole
+# build phase (Stage 4). Stages 3-4 are always heavy; within Stage 1-2 the
+# research_questions field is the switch.
 _HEAVY_STAGES = {"3", "4"}
 
 
-def _model_for_stage(stage: str) -> str:
-    """The model to use this turn. Heavy for the hard stages when a heavy model
-    is configured; otherwise always the light/default model."""
-    if CHATBOT_MODEL_HEAVY and stage in _HEAVY_STAGES:
+def _model_for_stage(stage: str, proposal: dict) -> str:
+    """The model to use this turn. Heavy once the work turns to the literature
+    review / drafting (see the note above), when a heavy model is configured;
+    otherwise always the light/default model."""
+    if not CHATBOT_MODEL_HEAVY:
+        return CHATBOT_MODEL
+    past_interview = bool((proposal.get("research_questions") or "").strip())
+    if stage in _HEAVY_STAGES or past_interview:
         return CHATBOT_MODEL_HEAVY
     return CHATBOT_MODEL
 
@@ -5148,7 +5156,7 @@ async def api_advisor_chat(req: Request):
     # in. Derived from the same proposal the prompt was built from, so the model
     # and the stage instructions always agree. A no-op (always CHATBOT_MODEL)
     # unless CHATBOT_MODEL_HEAVY is configured.
-    advisor_model = _model_for_stage(_derive_stage(current_proposal))
+    advisor_model = _model_for_stage(_derive_stage(current_proposal), current_proposal)
     session_key   = f"advisor_{session_id}"
 
     # Prefer whatever is already in memory; fall back to the persisted copy so a

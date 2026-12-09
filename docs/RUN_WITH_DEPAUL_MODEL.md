@@ -74,13 +74,18 @@ The advisor now answers using Qwen on DePaul's GPU.
 
 ## Hybrid: cheap/open model for the easy turns, Claude for the hard ones
 
-The advisor can run on TWO models at once and route by stage:
-- **Stages 1-2** (the interview — reflect and ask one question) → `CHATBOT_MODEL`
-- **Stages 3-4** (write the literature review, problem statement, methodology) → `CHATBOT_MODEL_HEAVY`
+The advisor can run on TWO models at once. The heavy line is **"from the
+literature review on"**:
+- **The interview** — specify the problem, draft the research questions → `CHATBOT_MODEL` (light/open)
+- **Everything from the literature review on** — the live literature search and
+  review, the problem statement, and the whole build phase (novelty, objectives,
+  methodology, ...) → `CHATBOT_MODEL_HEAVY` (strong)
 
-Set `CHATBOT_MODEL_HEAVY` and the app does the rest. The profile page and all the
-simple turns stay on `CHATBOT_MODEL`. Leave `CHATBOT_MODEL_HEAVY` unset and every
-turn uses `CHATBOT_MODEL` (single-model, unchanged).
+The switch is the research-questions field: once the interview has produced
+research questions, the next work is real drafting, so the strong model takes
+over. Set `CHATBOT_MODEL_HEAVY` and the app does the rest. The profile page and
+all the simple turns stay on `CHATBOT_MODEL`. Leave `CHATBOT_MODEL_HEAVY` unset
+and every turn uses `CHATBOT_MODEL` (single-model, unchanged).
 
 **Example A — self-hosted Qwen for the easy turns + Claude for the hard ones**
 (needs the tunnel up AND an `ANTHROPIC_API_KEY`):
