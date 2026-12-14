@@ -37,9 +37,13 @@ export PATH=$HOME/ollama/bin:$PATH
 export CUDA_VISIBLE_DEVICES=3
 export OLLAMA_HOST=127.0.0.1:11500
 export OLLAMA_CONTEXT_LENGTH=32768
+export OLLAMA_KEEP_ALIVE=-1        # keep the model resident in the GPU forever
 ollama serve
 # leave it running; detach with Ctrl-b then d
 ```
+`OLLAMA_KEEP_ALIVE=-1` is the important one: without it Ollama unloads the model
+from the GPU after ~5 min idle, and the next request is slow (or looks dead)
+while it reloads. With `-1` the model stays loaded between conversations.
 Quick check it's alive (from any aiscalar shell):
 ```bash
 curl -s http://127.0.0.1:11500/v1/models
@@ -47,11 +51,25 @@ curl -s http://127.0.0.1:11500/v1/models
 Should list `qwen`. If "address already in use" when starting: `pkill -u "$USER" -f ollama; sleep 3` then start again.
 
 ### Terminal 2 — the tunnel (on your LAPTOP) — keep open
+
+Use **autossh**, which reopens the tunnel automatically whenever it drops (a
+plain `ssh -N` dies on sleep/Wi-Fi blips and does not come back). One-time
+install: `brew install autossh`. Then:
 ```bash
-ssh -N -L 11500:127.0.0.1:11500 azhengis@aiscalar
+autossh -M 0 -N \
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -o ExitOnForwardFailure=yes \
+  -L 11500:127.0.0.1:11500 azhengis@aiscalar
 ```
-No output = working. This connects laptop → DePaul model. **Close it and the app
-can't reach the model.** Reopen it every session (it lives on your laptop).
+No output = working. This connects laptop → DePaul model, and **reconnects on its
+own** within seconds if the connection drops. Reopen it each session (it lives on
+your laptop). Plain `ssh -N -L 11500:127.0.0.1:11500 azhengis@aiscalar` still
+works if you do not have autossh, but it will not auto-recover.
+
+> Even with all this, the laptop sleeping or the Wi-Fi dropping can still break
+> the tunnel briefly. That is why the app has a **fallback** (below): if the
+> open model is unreachable on a given turn, that turn automatically runs on the
+> heavy model (Claude) instead, so the website never errors out.
 
 ### Terminal 3 — the website (on your LAPTOP) — keep open
 ```bash
@@ -115,6 +133,20 @@ On startup you'll see both lines:
 
 If the strong model is ALSO self-hosted (on a second server), point it there with
 `LLM_BASE_URL_HEAVY` / `LLM_API_KEY_HEAVY`.
+
+### Fallback — the website never breaks when the tunnel drops
+When `CHATBOT_MODEL_HEAVY` is set, any turn that would use the open model but
+**can't reach it** (tunnel down, server restarting) automatically runs on the
+heavy model (Claude) instead. The user sees a normal answer; the only
+difference is that turn used the vendor model. You'll see a server log line like
+`light model ... unreachable (ConnectionError); falling back to claude-...`.
+This is why the hybrid setup keeps working through the inevitable tunnel blips.
+(It's one-directional: a real request error is NOT hidden, and we never
+downgrade from the reliable heavy model to the flaky one.)
+
+> So for the fallback to protect you, run with BOTH a light model (the tunnel)
+> AND `CHATBOT_MODEL_HEAVY` + `ANTHROPIC_API_KEY` set. With only the open model
+> and no heavy model, a dropped tunnel still fails the turn.
 
 ---
 

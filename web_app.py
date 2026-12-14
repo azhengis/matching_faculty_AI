@@ -104,21 +104,58 @@ def _conn_for(model: str) -> tuple:
     return _LIGHT_BASE, _LIGHT_KEY
 
 
+def _is_conn_error(exc: Exception) -> bool:
+    """A connection-level failure (server down, tunnel dropped, timeout), as
+    opposed to a real request error (bad arguments, auth). Matched by the class
+    name and message rather than importing litellm's exception zoo, so it keeps
+    working across litellm versions."""
+    s = (type(exc).__name__ + " " + str(exc)).lower()
+    return any(h in s for h in (
+        "connection", "connect error", "timeout", "timed out", "refused",
+        "unreachable", "serviceunavailable", "service unavailable",
+        "apiconnection", "internalservererror", "max retries"))
+
+
 def _complete(**kwargs):
-    """litellm.completion with the right per-model connection injected.
+    """litellm.completion with the right per-model connection injected, and an
+    automatic LIGHT -> HEAVY fallback.
 
     Every advisor and profile completion goes through here so a hybrid run can
     mix a self-hosted model and a vendor model in one process without a leaking
     global api_base. When a tier has no base, nothing is injected and litellm
     talks to the vendor default with the API key it reads from the environment.
+
+    Fallback: the self-hosted light model reaches it through a laptop SSH tunnel
+    that WILL drop sometimes. When a light-model call fails to CONNECT (not a
+    real request error) and a heavy model is configured, the call is retried once
+    on the heavy model (e.g. Claude) so the website never breaks for the user —
+    that turn just runs on the vendor model instead. One-directional on purpose:
+    the vendor heavy model is the reliable path, so we never downgrade to the
+    flaky one.
     """
     model = kwargs.get("model") or CHATBOT_MODEL
     kwargs["model"] = model
     base, key = _conn_for(model)
     if base:
-        kwargs.setdefault("api_base", base)
-        kwargs.setdefault("api_key", key)
-    return _litellm.completion(**kwargs)
+        kwargs["api_base"] = base
+        kwargs["api_key"] = key
+    try:
+        return _litellm.completion(**kwargs)
+    except Exception as exc:
+        is_light = not (CHATBOT_MODEL_HEAVY and model == CHATBOT_MODEL_HEAVY)
+        if is_light and CHATBOT_MODEL_HEAVY and _is_conn_error(exc):
+            print(f"light model {model} unreachable ({type(exc).__name__}); "
+                  f"falling back to {CHATBOT_MODEL_HEAVY}", flush=True)
+            kwargs["model"] = CHATBOT_MODEL_HEAVY
+            hb, hk = _conn_for(CHATBOT_MODEL_HEAVY)
+            if hb:
+                kwargs["api_base"] = hb
+                kwargs["api_key"] = hk
+            else:                      # vendor default: clear the light-tier base
+                kwargs.pop("api_base", None)
+                kwargs.pop("api_key", None)
+            return _litellm.completion(**kwargs)
+        raise
 
 
 # Stage-based routing. The heavy line is "from the literature review on": the
